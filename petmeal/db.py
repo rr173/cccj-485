@@ -313,6 +313,133 @@ CREATE TABLE IF NOT EXISTS release_receipt(
     payload_json TEXT NOT NULL,
     payload_digest TEXT NOT NULL
 );
+
+-- =====================================================================
+-- Meal-fee reimbursement against restricted-purpose donations.
+-- Every monetary amount is an integer number of cents.
+-- =====================================================================
+
+-- A restricted donation: received amount, the stations it may pay for and the
+-- inclusive feeding-day range it applies to.  refunded_cents and paid_cents
+-- are cached totals derived from the immutable ledgers below.
+CREATE TABLE IF NOT EXISTS donation(
+    donation_id TEXT PRIMARY KEY,
+    received_cents INTEGER NOT NULL CHECK(received_cents > 0),
+    refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK(refunded_cents >= 0),
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK(paid_cents >= 0),
+    station_ids_json TEXT NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    CHECK(valid_to >= valid_from)
+);
+
+-- Partial returns of a specified donation.  refund_id is the retransmission
+-- number; the generic op_receipt table keeps same-number/same-content results.
+CREATE TABLE IF NOT EXISTS donation_refund(
+    refund_id TEXT PRIMARY KEY,
+    donation_id TEXT NOT NULL REFERENCES donation(donation_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- A reimbursement claim is anchored to exactly one centre-received positive
+-- fed record.  station_id/feeding_day are snapshots taken from that record so
+-- that a later pet transfer does not change attribution.
+CREATE TABLE IF NOT EXISTS reimbursement_claim(
+    claim_id TEXT PRIMARY KEY,
+    feeding_event_id TEXT NOT NULL UNIQUE REFERENCES feed_event(event_id),
+    station_id TEXT NOT NULL,
+    feeding_day TEXT NOT NULL,
+    meal TEXT,
+    pet_id TEXT,
+    requested_cents INTEGER NOT NULL CHECK(requested_cents > 0),
+    approved_cents INTEGER NOT NULL DEFAULT 0 CHECK(approved_cents >= 0),
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK(paid_cents >= 0),
+    status TEXT NOT NULL DEFAULT 'registered'
+        CHECK(status IN ('registered','approved')),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    approved_at TEXT,
+    approval_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_claim_station_day
+    ON reimbursement_claim(station_id, feeding_day);
+
+-- One open payment instruction per claim at a time.  amount_cents is the
+-- outstanding approved amount at creation and never changes.
+CREATE TABLE IF NOT EXISTS payment_order(
+    payment_id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES reimbursement_claim(claim_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    settled_cents INTEGER NOT NULL DEFAULT 0 CHECK(settled_cents >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_payment_claim ON payment_order(claim_id, status);
+
+-- Bank flow detail: globally unique serial number with a positive debit.
+CREATE TABLE IF NOT EXISTS bank_flow(
+    serial_no TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payment_order(payment_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    occurred_at TEXT,
+    received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_flow_payment ON bank_flow(payment_id);
+
+-- Bank closure receipt listing every serial of one payment instruction.
+CREATE TABLE IF NOT EXISTS bank_closure(
+    closure_id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL UNIQUE REFERENCES payment_order(payment_id),
+    serial_numbers_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
+-- Current reallocatable cover plan: unpaid claim obligations assigned to
+-- free donation balances over eligibility edges.  Replaced wholesale by the
+-- feasibility solver after every coverage-affecting operation.  These rows
+-- are promises/plans, never money movements.
+CREATE TABLE IF NOT EXISTS claim_donation_plan(
+    claim_id TEXT NOT NULL REFERENCES reimbursement_claim(claim_id),
+    donation_id TEXT NOT NULL REFERENCES donation(donation_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(claim_id, donation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_donation ON claim_donation_plan(donation_id);
+
+-- Immutable settlement allocation: once a payment closes, its actual debit
+-- total is split across the donations that funded that claim.  These rows
+-- are never updated or deleted and reduce donation free balances forever.
+CREATE TABLE IF NOT EXISTS payment_donation_allocation(
+    allocation_id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payment_order(payment_id),
+    claim_id TEXT NOT NULL REFERENCES reimbursement_claim(claim_id),
+    donation_id TEXT NOT NULL REFERENCES donation(donation_id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE(payment_id, donation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pda_donation ON payment_donation_allocation(donation_id);
+CREATE INDEX IF NOT EXISTS idx_pda_claim ON payment_donation_allocation(claim_id);
+
+-- Idempotency ledger for numbered write operations (claim registration,
+-- approval, refund, payment opening, bank flow and closure receipts).
+-- Same (kind, key) with the same request digest replays the stored result;
+-- the same number with different content is a conflict.
+CREATE TABLE IF NOT EXISTS op_receipt(
+    op_kind TEXT NOT NULL,
+    op_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(op_kind, op_key)
+);
 """
 
 STATION_SCHEMA = """
@@ -469,6 +596,7 @@ class Database:
         self.conn.execute("PRAGMA busy_timeout=5000")
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._closed = False
         with self._lock:
             self.conn.executescript(schema)
             self.conn.execute(
@@ -478,6 +606,9 @@ class Database:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self.conn.close()
 
     @contextmanager

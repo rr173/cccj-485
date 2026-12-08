@@ -10,6 +10,7 @@ from .db import CENTRAL_SCHEMA, Database
 from .errors import (Conflict, NotFound, PetMealError, ValidationError,
                      digest, jdump, new_id, today, utc_now)
 from .planner import find_replacement, plan_day
+from .reimbursement import register_reimbursement_routes
 from .safety import MACROS, new_version_allergy_hit
 
 MEAL_NAMES = ("breakfast", "lunch", "dinner", "snack", "extra")
@@ -120,6 +121,7 @@ class CentralApp:
         r.add("POST", r"/api/v1/impacts/(?P<run_id>[\w\-]+)/apply", self.impact_apply)
         r.add("GET", r"/api/v1/traceability", self.traceability)
         r.add("POST", r"/api/v1/exchanges", self.exchange_post)
+        register_reimbursement_routes(self, r)
         self.router = r
 
     @staticmethod

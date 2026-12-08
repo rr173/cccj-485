@@ -24,8 +24,11 @@ python3 -m petmeal station --db data/home_b.db --station-id home_b --port 8702 \
 # 独立进程端到端演示（自动拉起以上三个进程并演练全部场景）
 python3 demo.py
 
+# 餐费报销/定向捐款结算的可复跑 HTTP 示例（单中心进程 + 模拟银行回执）
+python3 demo_reimbursement.py
+
 # 测试（标准库 unittest，无需安装任何依赖）
-python3 -m unittest tests.test_petmeal -v
+python3 -m unittest tests.test_petmeal tests.test_reimbursement -v
 ```
 
 要求：Python 3.10+（开发环境为 3.11）。无第三方依赖。
@@ -117,6 +120,58 @@ python3 -m unittest tests.test_petmeal -v
 版本中的条目、使用过它的餐包（含其被排时的目录版本、状态、撤销原因、替代关系）以及
 每个餐包上的已知喂食记录。旧目录与已知喂食均可追溯，不因纠正而改写。
 
+### 9. 餐费报销与定向捐款结算（整数分；承诺优先于退款）
+
+寄养站有时先垫付餐费，中心用带用途限制的捐款报销。这一子系统只在中心进程内，
+**所有金额一律整数分（`*_cents`）**，银行数据由 HTTP 接口模拟（没有真实银行）。
+
+- **报销单锚定正量实喂记录**：`POST /api/v1/meal-reimbursements` 必须引用一条中心已收到、
+  `status='fed'` 且 `consumed_portions > 0` 的 `feed_event`。归属站点与喂食日在建单时
+  从该记录**快照**（`station_id` / `feeding_day`），宠物之后改站不影响归属。每条实喂记录
+  最多关联一张报销单（数据库 `UNIQUE(feeding_event_id)` + 事务内预检）。登记的是申请额
+  `requested_amount_cents`；财务通过 `POST …/{id}/approve` **一次性**核准不超过申请额的
+  `approved_amount_cents`（至少 1 分），核准后不可再次核准。
+- **捐款的用途边界**：`POST /api/v1/donations` 登记实收 `amount_cents`、可使用站点
+  `station_ids`（可多个，也接受单个 `station_id`）和含首尾的喂食日范围
+  `valid_from..valid_to`。一张报销单可由多笔合格捐款分担；合格边定义为
+  「报销单快照站点 ∈ 捐款站点」且「喂食日落在日期范围内」。
+- **覆盖不变量（核心）**：每次「核准新单」或「退回指定捐款的一部分」后，系统在同一
+  `BEGIN IMMEDIATE` 事务内用整数最大流求解一个覆盖方案——所有已核准未付额
+  （`approved - paid`）必须能分配到各捐款的自由余额
+  （`received - refunded - paid_allocated`）上。**未付分摊可以全局重新分配**；
+  能通过挪动未付资助满足的操作成功，并把新方案写入 `claim_donation_plan`；
+  不存在可行分配时抛 `coverage_insufficient`（409），**整笔操作回滚**，不留退款、
+  核准或方案痕迹。已经实付的金额与对应捐款的分摊保存在不可变的
+  `payment_donation_allocation` 中，永远不被重算或删除。
+- **付款指令与模拟银行回执**：每张报销单同一时间只能有一张 `open` 指令，
+  `POST …/{id}/payments` 开指令时金额由服务端推导为当时尚欠核准额（客户端若传
+  `amount_cents` 必须相等）。银行两类回执均可乱序送达：
+  - `POST /api/v1/bank/flows`：按全局唯一 `serial_no` 登记正数扣款流水；
+  - `POST /api/v1/bank/closures`：结案回执列出本次全部流水号（空列表表示零付款）。
+
+  只有当结案清单已收齐、每条流水都属于该付款号、没有清单外流水、且流水总额
+  **不超过**指令金额时才结案；否则保留 `open` 与整张指令的付款承诺（缺流水时返回
+  `awaiting_flows`，无回执时 `awaiting_closure`）。允许部分付款或零付款：结案时按当前
+  未付方案把实付总额削分到各捐款，落定不可变分摊，再重算剩余未付覆盖。结案后新出现的
+  流水一律 409 拒收；只有结案后才可为仍欠金额开新指令。
+- **编号重传与冲突**：报销单 `claim_id`、核准 `approval_id`、退款 `refund_id`、
+  付款号 `payment_id`、流水号 `serial_no`、结案号 `closure_id` 都走 `op_receipt`
+  幂等账本：同号同内容返回原结果（响应带 `duplicate:true`），同号改内容返回
+  `idempotency_conflict`（409）。所有写事务串行化（进程内可重入锁 +
+  `BEGIN IMMEDIATE` + 唯一约束），服务重启后状态与幂等账本都在 SQLite 中，
+  不会重复拨款或让资金不足的操作生效。
+- **财务查询**：`GET /api/v1/meal-reimbursements`、`GET …/{id}` 返回每张单的
+  申请/核准/已付/尚欠、归属快照、当前未付分摊方案、每张付款指令的金额/状态/
+  结案状态/流水/实付分摊；`GET /api/v1/donations/{id}` 返回捐款的已退款额、
+  余额（= 实收 − 已付 − 已退）、退款明细、**实付所支持的报销单**（含各单实付额与
+  付款号）以及当前计划分担的报销单。
+- **可复跑示例**：`python3 demo_reimbursement.py`（可 `--workdir DIR --port N`）
+  会拉起独立中心进程，完整演练「退回 D1 部分捐款 → 靠把 C2 的未付分摊从 D1
+  挪动到 D2 才成功」「首笔指令部分到账 4000/10000 结案 → 为余款 6000 开新指令、
+  结案回执先于流水乱序到达并结清」，以及幂等重传、同号改内容冲突、超额退款/
+  击穿承诺被整笔拒绝、结案后清单外流水拒收和最终账实对账。默认每次使用全新临时
+  数据库目录，可反复执行。
+
 ## HTTP 接口摘要
 
 统一：`Content-Type: application/json`；错误为
@@ -161,6 +216,20 @@ python3 -m unittest tests.test_petmeal -v
 | GET | `/api/v1/impacts`、`/impacts/{id}` | 影响运行与动作 |
 | POST | `/api/v1/impacts/{id}/apply` | 显式应用 hold/revoke/reoffer |
 | GET | `/api/v1/traceability` | 标签/批次追溯 |
+| GET/POST | `/api/v1/donations` | 登记定向捐款（整数分、站点、日期范围）/ 列表（含余额） |
+| GET | `/api/v1/donations/{id}` | 捐款详情：已退、余额、实付支持的报销单、未付计划 |
+| POST | `/api/v1/donations/{id}/refunds` | 退回指定捐款的一部分（`refund_id` 幂等；覆盖不足整笔拒绝） |
+| GET/POST | `/api/v1/meal-reimbursements` | 登记餐费报销单（锚定正量实喂记录）/ 列表 |
+| GET | `/api/v1/meal-reimbursements/{id}` | 单详情：核准/已付/尚欠、归属快照、分摊方案、付款与结案 |
+| POST | `/api/v1/meal-reimbursements/{id}/approve` | 财务一次性核准申请额内金额（`approval_id` 幂等；覆盖校验） |
+| POST | `/api/v1/meal-reimbursements/{id}/payments` | 开付款指令（`payment_id`；金额=当时尚欠；每单至多一张未结案） |
+| GET | `/api/v1/payments`、`/payments/{id}` | 付款指令、流水、结案状态与实付分摊 |
+| POST | `/api/v1/bank/flows` | 模拟银行流水回执（全局唯一 `serial_no`、正扣款；乱序/幂等） |
+| POST | `/api/v1/bank/closures` | 模拟银行结案回执（`closure_id` + 全部流水号；校验后结案） |
+
+> 报销/捐款/银行接口与其他中心写接口一样带 `X-Central-Token`（配置了 token 时）。
+> 错误码除通用 400/404/409/422 外，覆盖不足为 `coverage_insufficient`（409），
+> 同号改内容为 `idempotency_conflict`（409）。
 
 ### 家庭照护站
 
@@ -191,6 +260,15 @@ python3 -m unittest tests.test_petmeal -v
 `feed_event`、`station_meal_observation`、`dispatch_event`、`exchange`、
 `catalog_import`、`release_receipt`、`impact_run`、`impact_item`、`impact_action`。
 
+餐费报销子系统新增表（金额均为整数分）：`donation`（实收/已退/已付缓存、可用站点
+JSON、日期范围）、`donation_refund`（指定捐款的部分退回）、`reimbursement_claim`
+（锚定 `feed_event` 的唯一报销单，快照站点/喂食日，申请/核准/已付额与状态）、
+`payment_order`（每单至多一张 `open` 指令及其金额/结案结算额）、`bank_flow`
+（全局唯一流水号、付款号、正数扣款）、`bank_closure`（结案号与全部流水号清单）、
+`claim_donation_plan`（当前可重分配的未付覆盖方案）、
+`payment_donation_allocation`（不可变的实付捐款分摊）、`op_receipt`
+（编号写操作的同号同内容/改内容冲突账本）。
+
 站点主要表：`local_pet`、`local_allergen`、`local_requirement`、`local_package`、
 `local_package_batch`、`local_package_allergen`、`local_meal`、`local_outbox`、
 `local_precheck`、`local_alert`、`local_exchange`。
@@ -216,10 +294,35 @@ python3 -m unittest tests.test_petmeal -v
 
 每次运行可用 `--workdir` 指定数据库目录；演示为确定性、可重复执行。
 
+餐费报销/结算另有独立的可复跑 HTTP 示例（只拉起中心进程，银行回执由脚本模拟）：
+
+```bash
+python3 demo_reimbursement.py                 # 每次使用全新临时数据库
+python3 demo_reimbursement.py --workdir /tmp/reim --port 8830
+```
+
+它展示一笔**必须挪动未付资助才能成功**的捐款部分退回，以及部分到账后如何凭新指令
+结清余款、乱序回执与各类幂等/冲突/拒绝路径（详见上文第 9 节）。
+
 ## 测试
 
-`python3 -m unittest tests.test_petmeal -v` 覆盖：整数份/日范围/剪枝与不可行证明与预算
+```bash
+python3 -m unittest tests.test_petmeal tests.test_reimbursement -v
+# 或一次发现全部测试：
+python3 -m unittest discover -s tests -v
+```
+
+`tests.test_petmeal`（41 项）覆盖：整数份/日范围/剪枝与不可行证明与预算
 截断、别名边界匹配、缺口策略、目录版本不可变与冲突拒绝、计划排除过敏与缺口、
 不可排约束、释放扣库存与防重复发餐、部分喂食实绩、未知餐补排不得越上限、
 站点导入/离线账本/交班、交接矛盾防护、幂等重传、目录纠正三桶与显式处置、
-撤销退库规则、HTTP 鉴权/错误码。共 41 项。
+撤销退库规则、HTTP 鉴权/错误码。
+
+`tests.test_reimbursement`（39 项）覆盖：正量实喂锚点与归属快照（宠物改站不变）、
+一记录一单、金额整数分校验、核准额边界与一次性核准、覆盖不足整笔回滚、
+多捐款分担与全局重分配、退款触发未付挪动/击穿承诺拒绝/余额上限、
+部分付款后退款仍按剩余承诺判定、退款与编号幂等及同号改内容冲突、
+付款指令唯一未结案与金额推导、部分付款后余款新指令、零付款、回执乱序、
+超额/清单外/跨付款流水校验、标点流水号、结案后拒收清单外流水、未知资源 404 与列表过滤、
+重启后状态与幂等账本、多线程/多 HTTP 并发核准不超资金、短前缀别名路由。
+两个模块合计 80 项，全部通过。
